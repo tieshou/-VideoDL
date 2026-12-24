@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -27,6 +28,14 @@ enum class Quality(val label: String) {
 data class SavedItem(val name: String, val uri: Uri, val mime: String)
 
 /** 下载完成后请用户确认文件名；result 里返回不含扩展名的新名字 */
+/** 一个链接里有多个视频时的一项 */
+class PickEntry(val index: Int, val title: String, val duration: Double?, val width: Int?, val height: Int?, val thumbnail: String?) {
+    val thumb = androidx.compose.runtime.mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+}
+
+/** 让用户勾选要下载哪几个；result 返回选中的序号（从 1 开始），null 表示取消 */
+class PickAsk(val entries: List<PickEntry>, val result: CompletableDeferred<List<Int>?>)
+
 class RenameAsk(val original: String, val ext: String, val title: String, val result: CompletableDeferred<String>)
 
 class DownloadViewModel(app: Application) : AndroidViewModel(app) {
@@ -39,6 +48,7 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
     val version = mutableStateOf("")
     val saved = mutableStateListOf<SavedItem>()
     val renameAsk = mutableStateOf<RenameAsk?>(null)
+    val pickAsk = mutableStateOf<PickAsk?>(null)
     val loggedSites = mutableStateListOf<LoginSite>()
 
     private val processId = "videodl-main"
@@ -128,7 +138,27 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
             wl.acquire(2 * 60 * 60 * 1000L)
             val workDir = File(ctx().cacheDir, "dl/" + System.currentTimeMillis()).apply { mkdirs() }
             try {
+                if (WeChat.isWeChat(link)) {
+                    downloadWeChat(link, workDir)
+                    return@launch
+                }
+                val entries = probe(link, workDir)
+                var pickItems: List<Int>? = null
+                if (entries.size > 1) {
+                    val ask = PickAsk(entries, CompletableDeferred())
+                    withContext(Dispatchers.Main) {
+                        status.value = "这个链接里有 ${entries.size} 个视频，请选择要下载的"
+                        pickAsk.value = ask
+                    }
+                    entries.forEach { e -> launch { loadThumb(e) } }
+                    val chosen = ask.result.await()
+                    withContext(Dispatchers.Main) { pickAsk.value = null }
+                    if (chosen.isNullOrEmpty()) throw YoutubeDL.CanceledException()
+                    pickItems = chosen
+                    withContext(Dispatchers.Main) { status.value = "开始下载 ${chosen.size} 个视频…" }
+                }
                 val req = buildRequest(link, workDir, quality.value)
+                pickItems?.let { req.addOption("--playlist-items", it.joinToString(",")) }
                 val resp = YoutubeDL.execute(req, processId) { p, eta, line ->
                     viewModelScope.launch(Dispatchers.Main) {
                         if (p >= 0) progress.value = p / 100f
@@ -137,7 +167,7 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val dbg = resp.err.lines().filter {
-                    it.contains("ffmpeg", true) || it.contains("exe versions") || it.contains("WARNING") || it.contains("Merg")
+                    it.contains("format(s)") || it.contains("ffmpeg", true) || it.contains("exe versions") || it.contains("WARNING") || it.contains("Merg")
                 }.joinToString("\n")
                 withContext(Dispatchers.Main) {
                     if (dbg.isNotBlank()) log.value = (log.value + "\n" + dbg).takeLast(4000)
@@ -145,6 +175,9 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val files = workDir.walkTopDown().filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }.toList()
                 if (files.isEmpty()) throw IllegalStateException("没有生成文件")
+                withContext(Dispatchers.Main) {
+                    log.value = (log.value + "\n[下载得到 ${files.size} 个文件] " + files.joinToString(" | ") { it.name.takeLast(50) }).takeLast(4000)
+                }
                 val finalFiles = mergeIfSplit(files, workDir)
                 val items = finalFiles.mapIndexed { i, f -> saveToMediaStore(f, askName(f, i, finalFiles.size)) }
                 withContext(Dispatchers.Main) {
@@ -157,7 +190,7 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Throwable) {
                 val m = (e.message ?: e.toString()).lines().lastOrNull { it.contains("ERROR") } ?: (e.message ?: e.toString())
                 withContext(Dispatchers.Main) {
-                    val needLogin = listOf("login", "cookies", "sign in", "private", "Requested content is not available")
+                    val needLogin = listOf("login", "cookies", "sign in", "private", "Requested content is not available", "not a bot", "confirm your age")
                         .any { m.contains(it, true) }
                     status.value = "失败：" + m.take(300) +
                         if (needLogin) "\n（这个视频可能要登录才能下载，可以先点「登录网站」）" else "\n（可以先点「更新引擎」再试）"
@@ -165,6 +198,7 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 workDir.deleteRecursively()
+                File(workDir.parentFile, workDir.name + ".cookies.txt").delete()
                 if (wl.isHeld) wl.release()
                 withContext(Dispatchers.Main) { busy.value = false }
             }
@@ -181,8 +215,142 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    @Volatile private var wxCancelled = false
+
     fun cancel() {
+        wxCancelled = true
         YoutubeDL.destroyProcessById(processId)
+    }
+
+    private fun addLog(s: String) {
+        viewModelScope.launch(Dispatchers.Main) { log.value = (log.value + "\n" + s).takeLast(4000) }
+    }
+
+    /** 微信公众号文章：自己解析直链下载（yt-dlp 不支持） */
+    private suspend fun downloadWeChat(link: String, workDir: File) {
+        wxCancelled = false
+        val art = WeChat.parse(link)
+        addLog("[微信] 标题：${art.title}，视频数：${art.videos.size}")
+        if (art.videos.isEmpty()) throw IllegalStateException("这篇文章里没找到视频（视频号视频和腾讯视频外链暂不支持）")
+        val q = quality.value
+        val maxShort = when (q) { Quality.P1080 -> 1080; Quality.P720 -> 720; Quality.AUDIO -> 480; else -> null }
+        var chosen = (1..art.videos.size).toList()
+        if (art.videos.size > 1) {
+            val entries = art.videos.mapIndexed { i, v ->
+                val best = WeChat.pick(v, maxShort)
+                PickEntry(i + 1, "${art.title} (${i + 1})", best?.duration, best?.width, best?.height, v.cover)
+            }
+            val ask = PickAsk(entries, CompletableDeferred())
+            withContext(Dispatchers.Main) {
+                status.value = "这篇文章里有 ${entries.size} 个视频，请选择要下载的"
+                pickAsk.value = ask
+            }
+            entries.forEach { e -> viewModelScope.launch(Dispatchers.IO) { loadThumb(e) } }
+            val r = ask.result.await()
+            withContext(Dispatchers.Main) { pickAsk.value = null }
+            if (r.isNullOrEmpty()) throw YoutubeDL.CanceledException()
+            chosen = r
+        }
+        val files = mutableListOf<File>()
+        for ((n, idx) in chosen.withIndex()) {
+            val v = art.videos[idx - 1]
+            val variant = WeChat.pick(v, maxShort) ?: continue
+            addLog("[微信] 第 $idx 个：f${variant.formatId} ${variant.width}x${variant.height}")
+            val name = art.title.replace(Regex("[\\\\/:*?\"<>|\\n\\r]"), "_").take(80) +
+                (if (art.videos.size > 1) " [$idx]" else "")
+            val mp4 = File(workDir, "$name.mp4")
+            WeChat.download(variant.url, mp4, { wxCancelled }) { p ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    val overall = (n + p) / chosen.size
+                    progress.value = overall
+                    status.value = "下载中 ${"%.1f".format(overall * 100)}%（${n + 1}/${chosen.size}）"
+                }
+            }
+            if (q == Quality.AUDIO) {
+                val m4a = File(workDir, "$name.m4a")
+                WeChat.extractAudio(mp4, m4a)
+                mp4.delete()
+                files += m4a
+            } else files += mp4
+        }
+        if (files.isEmpty()) throw IllegalStateException("没有生成文件")
+        withContext(Dispatchers.Main) { status.value = "正在保存到相册…" }
+        val items = files.mapIndexed { i, f -> saveToMediaStore(f, askName(f, i, files.size)) }
+        withContext(Dispatchers.Main) {
+            saved.addAll(0, items)
+            progress.value = 1f
+            status.value = "完成：" + items.joinToString("、") { it.name }
+        }
+    }
+
+    /** 先用 -J 解析一遍，看链接里有几个视频 */
+    private fun probe(link: String, dir: File): List<PickEntry> {
+        var last: Throwable? = null
+        repeat(2) { attempt ->
+            try {
+                return probeOnce(link, dir)
+            } catch (e: YoutubeDL.CanceledException) {
+                throw e
+            } catch (e: Throwable) {
+                last = e
+                val msg = (e.message ?: e.toString()).lines().filter { it.isNotBlank() }.takeLast(3).joinToString("\n")
+                viewModelScope.launch(Dispatchers.Main) {
+                    log.value = (log.value + "\n[解析失败 第${attempt + 1}次] " + msg.take(600)).takeLast(4000)
+                }
+                if (attempt == 0) Thread.sleep(1500)
+            }
+        }
+        viewModelScope.launch(Dispatchers.Main) {
+            log.value = (log.value + "\n[解析两次都失败，改为直接下载全部视频]").takeLast(4000)
+        }
+        return emptyList()
+    }
+
+    private fun probeOnce(link: String, dir: File): List<PickEntry> {
+        return run {
+            val r = YoutubeDLRequest(link)
+            r.addOption("-J")
+            r.addOption("--flat-playlist")
+            r.addOption("--no-playlist")
+            Cookies.combined(ctx(), dir)?.let { r.addOption("--cookies", it.absolutePath) }
+            val out = YoutubeDL.execute(r, processId).out
+            val jsonLine = out.lines().lastOrNull { it.trimStart().startsWith("{") } ?: out.substring(out.indexOf('{'))
+            val j = org.json.JSONObject(jsonLine)
+            val arr = j.optJSONArray("entries")
+            viewModelScope.launch(Dispatchers.Main) {
+                log.value = (log.value + "\n[解析] 类型=" + j.optString("_type", "video") + " 视频数=" + (arr?.length() ?: 1)).takeLast(4000)
+            }
+            if (arr == null) return emptyList()
+            (0 until arr.length()).mapNotNull { i ->
+                val e = arr.optJSONObject(i) ?: return@mapNotNull null
+                fun str(k: String) = if (e.has(k) && !e.isNull(k)) e.optString(k) else null
+                fun int(k: String) = if (e.has(k) && !e.isNull(k)) e.optInt(k) else null
+                val thumb = str("thumbnail") ?: e.optJSONArray("thumbnails")?.let { t ->
+                    if (t.length() > 0) t.optJSONObject(t.length() - 1)?.optString("url") else null
+                }
+                PickEntry(i + 1, str("title") ?: "视频 ${i + 1}",
+                    if (e.has("duration") && !e.isNull("duration")) e.optDouble("duration") else null,
+                    int("width"), int("height"), thumb)
+            }
+        }
+    }
+
+    private fun loadThumb(e: PickEntry) {
+        val u = e.thumbnail ?: return
+        try {
+            val url = if (u.contains("pbs.twimg.com") && u.contains("name=orig")) u.replace("name=orig", "name=small") else u
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 10000; conn.readTimeout = 10000
+            val bytes = conn.inputStream.use { it.readBytes() }
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > 480) sample *= 2
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) ?: return
+            val img = bmp.asImageBitmap()
+            viewModelScope.launch(Dispatchers.Main) { e.thumb.value = img }
+        } catch (_: Throwable) { }
     }
 
     private fun buildRequest(link: String, dir: File, q: Quality): YoutubeDLRequest {
@@ -194,16 +362,26 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
         Cookies.combined(ctx(), dir)?.let { r.addOption("--cookies", it.absolutePath) }
         when (q) {
             Quality.AUDIO -> {
+                // 直接下载 m4a 音轨，不用 -x 转码（这台手机上 ffmpeg 跑不起来）
                 r.addOption("-f", "ba[ext=m4a]/ba/b")
-                r.addOption("-x")
-                r.addOption("--audio-format", "m4a")
             }
             else -> {
-                r.addOption("-f", "bv*+ba/b")
+                // X 同时提供「音视频合一」的 http-* mp4（和 hls 同分辨率），优先用它，省掉合并这一步
+                val isX = Regex("^https?://([a-z0-9-]+\\.)?(x|twitter)\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(link)
+                // Instagram 的 DASH 分轨合并后容易音画不同步，优先用自带音频的单文件
+                val isIg = Regex("^https?://([a-z0-9-]+\\.)?instagram\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(link)
+                val fmt = when {
+                    isX -> "best[format_id^=http]/b/bv*+ba"
+                    isIg -> "b/bv*[vcodec!^=av01]+ba"
+                    else -> "bv*[vcodec!^=av01]+ba[ext=m4a]/bv*[vcodec!^=av01]+ba/b"
+                }
+                r.addOption("-f", fmt)
+                viewModelScope.launch(Dispatchers.Main) { log.value = (log.value + "\n[格式选择] " + fmt).takeLast(4000) }
                 val sort = when (q) {
                     Quality.P1080 -> "res:1080,vcodec:h264,ext:mp4:m4a"
                     Quality.P720 -> "res:720,vcodec:h264,ext:mp4:m4a"
-                    else -> "res,ext:mp4:m4a"
+                    // 「最佳」也优先 H.264：YouTube 的最高分辨率往往是 AV1/VP9，手机自带播放器解不了，只剩声音
+                    else -> "vcodec:h264,res,ext:mp4:m4a"
                 }
                 r.addOption("-S", sort)
                 r.addOption("--merge-output-format", "mp4")
@@ -278,24 +456,44 @@ class DownloadViewModel(app: Application) : AndroidViewModel(app) {
             val vIdx = muxer.addTrack(vEx.getTrackFormat(vt))
             val aIdx = muxer.addTrack(aEx.getTrackFormat(at))
             muxer.start()
-            val buf = java.nio.ByteBuffer.allocate(4 * 1024 * 1024)
+            val buf = java.nio.ByteBuffer.allocate(8 * 1024 * 1024)
             val info = android.media.MediaCodec.BufferInfo()
-            fun copy(ex: android.media.MediaExtractor, idx: Int) {
-                while (true) {
-                    buf.clear()
-                    val size = ex.readSampleData(buf, 0)
-                    if (size < 0) break
-                    info.offset = 0
-                    info.size = size
-                    info.presentationTimeUs = ex.sampleTime
-                    info.flags = if ((ex.sampleFlags and android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0)
-                        android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    muxer.writeSampleData(idx, buf, info)
-                    ex.advance()
+            // 两条轨按时间交替写入；fMP4 里 MediaExtractor 有时不报关键帧，就把视频第一帧标成关键帧；
+            // 时间戳保证单调递增，避免 MPEG4Writer 在 stop 时报错
+            // 两条轨用同一个起点，保留它们之间原有的时间差，否则会音画不同步
+            val base = minOf(vEx.sampleTime.coerceAtLeast(0), aEx.sampleTime.coerceAtLeast(0))
+            val vBase = base
+            val aBase = base
+            var vDone = false; var aDone = false
+            var vLast = -1L; var aLast = -1L
+            var vFirst = true
+            var vCount = 0; var aCount = 0
+            while (!vDone || !aDone) {
+                val useVideo = when {
+                    vDone -> false
+                    aDone -> true
+                    else -> (vEx.sampleTime - vBase) <= (aEx.sampleTime - aBase)
                 }
+                val ex = if (useVideo) vEx else aEx
+                buf.clear()
+                val size = ex.readSampleData(buf, 0)
+                if (size < 0) { if (useVideo) vDone = true else aDone = true; continue }
+                if (size == 0) { ex.advance(); continue }
+                var t = ex.sampleTime - (if (useVideo) vBase else aBase)
+                if (t < 0) t = 0
+                // 视频有 B 帧时，解码顺序里的时间戳本来就不是递增的，不能强行改成递增，
+                // 否则整段画面会被压缩到开头几秒播完、之后卡住不动，声音照常走
+                if (useVideo) { vLast = maxOf(vLast, t) } else { if (t <= aLast) t = aLast + 1; aLast = t }
+                var flags = if ((ex.sampleFlags and android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0)
+                    android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                if (useVideo && vFirst) { flags = flags or android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME; vFirst = false }
+                if (!useVideo) flags = flags or android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME
+                info.set(0, size, t, flags)
+                muxer.writeSampleData(if (useVideo) vIdx else aIdx, buf, info)
+                if (useVideo) vCount++ else aCount++
+                ex.advance()
             }
-            copy(vEx, vIdx)
-            copy(aEx, aIdx)
+            if (vCount == 0 || aCount == 0) throw IllegalStateException("读不到样本 v=$vCount a=$aCount")
             muxer.stop()
         } finally {
             try { muxer.release() } catch (_: Throwable) {}

@@ -8,7 +8,14 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -119,6 +126,7 @@ fun Screen(vm: DownloadViewModel) {
             Text(vm.status.value, style = MaterialTheme.typography.bodyMedium)
 
             vm.renameAsk.value?.let { ask -> RenameDialog(ask) }
+            vm.pickAsk.value?.let { ask -> PickDialog(ask) }
 
             HorizontalDivider()
             var showSites by remember { mutableStateOf(false) }
@@ -189,6 +197,54 @@ fun RenameDialog(ask: RenameAsk) {
         },
         confirmButton = { Button(onClick = { ask.result.complete(name) }) { Text("保存") } },
         dismissButton = { TextButton(onClick = { ask.result.complete(ask.original) }) { Text("用原名") } },
+        properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
+    )
+}
+
+@Composable
+fun PickDialog(ask: PickAsk) {
+    val chosen = remember(ask) { mutableStateListOf<Int>().apply { addAll(ask.entries.map { it.index }) } }
+    AlertDialog(
+        onDismissRequest = { },
+        title = { Text("有 ${ask.entries.size} 个视频，选要下载的") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { chosen.clear(); chosen.addAll(ask.entries.map { it.index }) }) { Text("全选") }
+                    TextButton(onClick = { chosen.clear() }) { Text("全不选") }
+                }
+                ask.entries.forEach { e ->
+                    val on = e.index in chosen
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { if (on) chosen.remove(e.index) else chosen.add(e.index) }
+                    ) {
+                        Checkbox(checked = on, onCheckedChange = { if (it) chosen.add(e.index) else chosen.remove(e.index) })
+                        val img = e.thumb.value
+                        Box(Modifier.size(64.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xFFE0E0E0)),
+                            contentAlignment = Alignment.Center) {
+                            if (img != null) Image(img, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            else Text("${e.index}")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("视频 ${e.index}", style = MaterialTheme.typography.bodyMedium)
+                            val info = listOfNotNull(
+                                e.duration?.let { d -> val t = d.toInt(); if (t >= 60) "${t / 60}分${t % 60}秒" else "${t}秒" },
+                                if (e.width != null && e.height != null) "${e.width}×${e.height}" else null
+                            ).joinToString(" · ")
+                            if (info.isNotEmpty()) Text(info, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(enabled = chosen.isNotEmpty(), onClick = { ask.result.complete(chosen.sorted()) }) {
+                Text("下载所选（${chosen.size}）")
+            }
+        },
+        dismissButton = { TextButton(onClick = { ask.result.complete(null) }) { Text("取消") } },
         properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false)
     )
 }

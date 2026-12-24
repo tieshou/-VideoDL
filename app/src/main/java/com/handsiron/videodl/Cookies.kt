@@ -9,6 +9,9 @@ data class LoginSite(val key: String, val label: String, val loginUrl: String, v
 
 object Cookies {
     val sites = listOf(
+        // YouTube：用 Google 账号登录，登录完会跳回 m.youtube.com，yt-dlp 需要 .youtube.com 下的 Cookie
+        LoginSite("youtube", "YouTube", "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fm.youtube.com%2F", ".youtube.com",
+            listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com")),
         LoginSite("instagram", "Instagram", "https://www.instagram.com/accounts/login/", ".instagram.com",
             listOf("https://www.instagram.com", "https://i.instagram.com")),
         LoginSite("facebook", "Facebook", "https://m.facebook.com/login/", ".facebook.com",
@@ -65,7 +68,8 @@ object Cookies {
     fun combined(c: Context, workDir: File): File? {
         val files = loggedIn(c).map { siteFile(c, it) }
         if (files.isEmpty()) return null
-        val out = File(workDir, "cookies.txt")
+        // 放在下载目录外面，免得被当成下载结果保存到相册
+        val out = File(workDir.parentFile ?: c.cacheDir, workDir.name + ".cookies.txt")
         out.writeText("# Netscape HTTP Cookie File\n" + files.joinToString("") { f ->
             f.readLines().filter { it.isNotBlank() && !it.startsWith("#") }.joinToString("\n", postfix = "\n")
         })

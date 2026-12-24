@@ -57,7 +57,8 @@ class LoginActivity : ComponentActivity() {
                                 settings.domStorageEnabled = true
                                 settings.databaseEnabled = true
                                 // 去掉 WebView 标记，部分网站会拦截内嵌浏览器登录
-                                settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                                // Google 还会看 "Version/4.0"，一起去掉，否则会提示「此浏览器或应用可能不安全」
+                                settings.userAgentString = settings.userAgentString.replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "")
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 webChromeClient = WebChromeClient()
                                 webViewClient = object : WebViewClient() {
